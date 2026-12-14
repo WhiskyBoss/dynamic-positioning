@@ -1,0 +1,376 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>動力定位系統 Dynamic Positioning — PID 控制與推力分配最佳化</title>
+<style>
+:root{--bg:#07131f;--card:#0d2033;--card2:#10283f;--ink:#e8f2fa;--mut:#93aec4;--acc:#ffb454;--acc2:#39c2d7;--bad:#ff6b6b;--good:#51d88a;--line:#1d3a54}
+*{box-sizing:border-box}body{margin:0;background:linear-gradient(180deg,#050e18,#0a1c2e);color:var(--ink);font-family:"PingFang TC","Microsoft JhengHei",system-ui,sans-serif;line-height:1.55}
+header{padding:22px 16px 6px;max-width:1180px;margin:auto}
+h1{margin:0;font-size:clamp(22px,4.5vw,34px);letter-spacing:.02em}h1 .en{color:var(--acc2);font-size:.62em;display:block;letter-spacing:.14em;text-transform:uppercase}
+.sub{color:var(--mut);max-width:860px;margin:8px 0 0}
+main{max-width:1180px;margin:auto;padding:14px 16px 30px;display:grid;gap:14px}
+.grid{display:grid;gap:14px}@media(min-width:900px){.grid{grid-template-columns:1.55fr 1fr}}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px 16px;box-shadow:0 8px 24px rgba(0,0,0,.35)}
+.card h2{margin:0 0 10px;font-size:17px;color:var(--acc)}
+canvas{width:100%;height:auto;display:block;background:#081a2b;border-radius:10px;border:1px solid var(--line)}
+.ctl{display:grid;grid-template-columns:118px 1fr 74px;align-items:center;gap:8px;margin:7px 0;font-size:14px}
+.ctl output{text-align:right;color:var(--acc2);font-variant-numeric:tabular-nums}
+input[type=range]{width:100%;accent-color:var(--acc)}
+.btns{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0}
+button{background:var(--card2);color:var(--ink);border:1px solid var(--line);border-radius:9px;padding:8px 13px;cursor:pointer;font-size:14px}
+button:hover{border-color:var(--acc)}button.on{background:var(--acc);color:#221503;font-weight:700}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(128px,1fr));gap:9px}
+.kpi{background:var(--card2);border:1px solid var(--line);border-radius:10px;padding:9px 11px}
+.kpi b{display:block;font-size:19px;color:var(--acc2);font-variant-numeric:tabular-nums}.kpi span{font-size:12px;color:var(--mut)}
+table{width:100%;border-collapse:collapse;font-size:13.5px;font-variant-numeric:tabular-nums}
+th,td{padding:5px 6px;border-bottom:1px solid var(--line);text-align:right}th:first-child,td:first-child{text-align:left}
+.bar{height:9px;background:#0a1a2a;border-radius:5px;overflow:hidden;min-width:70px}.bar i{display:block;height:100%;background:linear-gradient(90deg,var(--acc2),var(--acc))}
+.warn{color:var(--bad);font-weight:700}.ok{color:var(--good);font-weight:700}
+.note{color:var(--mut);font-size:13px}
+footer{max-width:1180px;margin:auto;padding:0 16px 34px;color:var(--mut);font-size:12.5px}
+code{color:var(--acc)}
+</style>
+</head>
+<body>
+<header>
+<h1><span class="en">Dynamic Positioning · DP-2 Simulator</span>動力定位系統</h1>
+<p class="sub">DP 船在風、浪、流擾動下，以三自由度（縱移／橫移／艏搖）PID 控制器計算所需廣義力 τ=[F<sub>x</sub>,F<sub>y</sub>,M<sub>z</sub>]，再由推力分配最佳化——加權偽逆（二次規劃 min Σw<sub>i</sub>|f<sub>i</sub>|² 之閉式解）加飽和再分配（active-set）——把 τ 分給 4 具全迴旋推進器。點海圖可設定目標船位；試著關掉一具推進器或把風浪推到極限，看分配如何重組、何時飽和失位。</p>
+</header>
+<main>
+<div class="grid">
+<section class="card">
+<h2>海圖（俯視，北向上）— 點按設定目標</h2>
+<canvas id="sea" width="820" height="560" aria-label="DP 船位海圖"></canvas>
+<div class="btns">
+<button id="btnPlay" class="on">⏸ 暫停</button>
+<button id="btnReset">↺ 重置船位</button>
+<button id="btnGust">💨 陣風突襲</button>
+<button id="btnFault">⚠ 模擬 T3 故障</button>
+<button id="btnFF" class="on">環境前饋：開</button>
+</div>
+<div class="kpis">
+<div class="kpi"><b id="kErr">–</b><span>位置誤差 (m)</span></div>
+<div class="kpi"><b id="kPsi">–</b><span>艏向誤差 (°)</span></div>
+<div class="kpi"><b id="kTau">–</b><span>推力需求 |F| (kN)</span></div>
+<div class="kpi"><b id="kPow">–</b><span>推進功率估計 (kW)</span></div>
+<div class="kpi"><b id="kSat">–</b><span>分配狀態</span></div>
+<div class="kpi"><b id="kTime">–</b><span>模擬時間 (s)</span></div>
+</div>
+</section>
+<section class="card">
+<h2>環境擾動</h2>
+<div class="ctl"><label for="wind">風速</label><input id="wind" type="range" min="0" max="40" step="0.5" value="15"><output id="windV"></output></div>
+<div class="ctl"><label for="windDir">風向（來向）</label><input id="windDir" type="range" min="0" max="360" step="5" value="315"><output id="windDirV"></output></div>
+<div class="ctl"><label for="curr">流速</label><input id="curr" type="range" min="0" max="3" step="0.1" value="0.8"><output id="currV"></output></div>
+<div class="ctl"><label for="currDir">流向（去向）</label><input id="currDir" type="range" min="0" max="360" step="5" value="90"><output id="currDirV"></output></div>
+<div class="ctl"><label for="hs">有義波高 H<sub>s</sub></label><input id="hs" type="range" min="0" max="8" step="0.2" value="2"><output id="hsV"></output></div>
+<div class="ctl"><label for="waveDir">波向（來向）</label><input id="waveDir" type="range" min="0" max="360" step="5" value="315"><output id="waveDirV"></output></div>
+<h2 style="margin-top:16px">目標與控制器</h2>
+<div class="ctl"><label for="tx">目標北向 x</label><input id="tx" type="range" min="-60" max="60" step="1" value="0"><output id="txV"></output></div>
+<div class="ctl"><label for="ty">目標東向 y</label><input id="ty" type="range" min="-60" max="60" step="1" value="0"><output id="tyV"></output></div>
+<div class="ctl"><label for="tpsi">目標艏向</label><input id="tpsi" type="range" min="0" max="360" step="5" value="0"><output id="tpsiV"></output></div>
+<div class="ctl"><label for="gain">PID 增益倍率</label><input id="gain" type="range" min="0.3" max="2.5" step="0.1" value="1"><output id="gainV"></output></div>
+<div class="ctl"><label for="speed">模擬倍速</label><input id="speed" type="range" min="1" max="10" step="1" value="3"><output id="speedV"></output></div>
+<p class="note">增益由自然頻率設計：K<sub>p</sub>=mω<sub>n</sub>²、K<sub>d</sub>=2ζω<sub>n</sub>m（ω<sub>n</sub>=0.08 rad/s、ζ=0.9），積分項消除穩態誤差並含抗飽和（anti-windup）鉗制。前饋以估計之平均環境力預先補償，積分只修正殘差。</p>
+</section>
+</div>
+<section class="card">
+<h2>推力分配結果（即時）</h2>
+<table><thead><tr><th>推進器</th><th>位置 (m)</th><th>f<sub>x</sub> (kN)</th><th>f<sub>y</sub> (kN)</th><th>|f| (kN)</th><th>方位角 (°)</th><th>負載率</th><th></th></tr></thead>
+<tbody id="thrBody"></tbody></table>
+<p class="note" id="allocNote"></p>
+<p class="note">分配問題：min Σ w<sub>i</sub>|f<sub>i</sub>|² s.t. B·u=τ、|f<sub>i</sub>|≤450 kN。無飽和時解為加權偽逆 u=W<sup>−1</sup>B<sup>T</sup>(BW<sup>−1</sup>B<sup>T</sup>)<sup>−1</sup>τ（即二次規劃 KKT 條件之閉式解）；某具超限時將其沿原方向鉗制於上限並固定，殘差 τ 對其餘推進器重新求解（active-set 迭代），直到全部滿足上限或無自由推進器——後者即推力不足、船位將漂移。功率以 P∝|f|<sup>3/2</sup> 估計。</p>
+</section>
+</main>
+<footer>
+<p><strong>免責聲明 Disclaimer：</strong>本網站為非營利教育用途之教學模擬，船體參數、環境力係數（風壓／流阻／波浪漂移力）與控制器設計皆為示意／教學模型之近似，並非任何實際 DP 系統之設計、操作或能力分析依據；實際動力定位作業須遵循 IMO MSC.1/Circ.1580、船級社規範與船舶 DP 操作手冊。Approximations are illustrative teaching models only.</p>
+</footer>
+<script>
+'use strict';
+/* ---------- core math ---------- */
+const D2R=Math.PI/180, R2D=180/Math.PI;
+function wrapPi(a){while(a>Math.PI)a-=2*Math.PI;while(a<-Math.PI)a+=2*Math.PI;return a;}
+function createRng(seed){let s=(seed>>>0)||1;return function(){s=(s*1664525+1013904223)>>>0;return s/4294967296;};}
+/* 3x3 inverse via adjugate; returns null if singular */
+function inv3(m){
+  const[a,b,c,d,e,f,g,h,i]=m;
+  const A=e*i-f*h,B=-(d*i-f*g),C=d*h-e*g,det=a*A+b*B+c*C;
+  if(!isFinite(det)||Math.abs(det)<1e-12)return null;
+  const s=1/det;
+  return [A*s,-(b*i-c*h)*s,(b*f-c*e)*s, B*s,(a*i-c*g)*s,-(a*f-c*d)*s, C*s,-(a*h-b*g)*s,(a*e-b*d)*s];
+}
+/* ---------- vessel & thrusters ---------- */
+const VESSEL={mass:8.0e6, Iz:4.53e9, L:80, B:20, dampX:1.6e5, dampY:4.2e5, dampPsi:2.6e8,
+  windAreaFront:300, windAreaLat:850, currAreaFront:120, currAreaLat:480};
+const TMAX=450e3;
+const THRUSTERS=[
+  {id:'T1',x:28,y:-8},{id:'T2',x:28,y:8},{id:'T3',x:-28,y:-8},{id:'T4',x:-28,y:8}
+];
+/* configuration matrix B (3 x 2n): tau = B u, u=[fx1,fy1,fx2,fy2,...] body frame */
+function buildB(thrusters){
+  const B=[[],[],[]];
+  for(const t of thrusters){B[0].push(1,0);B[1].push(0,1);B[2].push(-t.y,t.x);}
+  return B;
+}
+function applyB(B,u){return [0,1,2].map(r=>B[r].reduce((s,v,k)=>s+v*u[k],0));}
+/* Weighted pseudo-inverse allocation with active-set saturation redistribution.
+   Solves min sum w_i|f_i|^2 s.t. B u = tau, |f_i|<=tmax (per-thruster cap array optional).
+   opts: {weights:[], caps:[], disabled:[]} */
+function allocate(tau,thrusters,opts){
+  opts=opts||{};
+  const n=thrusters.length;
+  const weights=opts.weights||thrusters.map(()=>1);
+  const caps=opts.caps||thrusters.map(()=>TMAX);
+  const disabled=opts.disabled||thrusters.map(()=>false);
+  const B=buildB(thrusters);
+  const u=new Array(2*n).fill(0);
+  const fixed=new Array(n).fill(false);
+  for(let i=0;i<n;i++)if(disabled[i])fixed[i]=true;
+  let residual=tau.slice(), saturated=[];
+  for(let iter=0;iter<=n;iter++){
+    const free=[];for(let i=0;i<n;i++)if(!fixed[i])free.push(i);
+    if(!free.length)break;
+    /* M = B W^-1 B^T over free thrusters */
+    const M=new Array(9).fill(0);
+    for(const i of free){
+      const wi=1/weights[i], t=thrusters[i];
+      const cols=[[1,0,-t.y],[0,1,t.x]]; /* B columns for fx_i, fy_i */
+      for(const col of cols)for(let r=0;r<3;r++)for(let c=0;c<3;c++)M[r*3+c]+=wi*col[r]*col[c];
+    }
+    const Minv=inv3(M);
+    if(!Minv)break;
+    const lam=[0,1,2].map(r=>Minv[r*3]*residual[0]+Minv[r*3+1]*residual[1]+Minv[r*3+2]*residual[2]);
+    let worst=-1,worstRatio=1;
+    const cand={};
+    for(const i of free){
+      const t=thrusters[i],wi=1/weights[i];
+      const fx=wi*(lam[0]-t.y*lam[2]), fy=wi*(lam[1]+t.x*lam[2]);
+      cand[i]=[fx,fy];
+      const ratio=Math.hypot(fx,fy)/caps[i];
+      if(ratio>worstRatio){worstRatio=ratio;worst=i;}
+    }
+    if(worst<0){
+      for(const i of free){u[2*i]=cand[i][0];u[2*i+1]=cand[i][1];}
+      residual=[0,0,0];
+      break;
+    }
+    /* clamp worst offender along its direction, fix it, resolve remainder */
+    const i=worst,[fx,fy]=cand[i],mag=Math.hypot(fx,fy),s=caps[i]/mag;
+    u[2*i]=fx*s;u[2*i+1]=fy*s;fixed[i]=true;saturated.push(i);
+    const got=applyB(B,u);
+    residual=[tau[0]-got[0],tau[1]-got[1],tau[2]-got[2]];
+    if(iter===n)break;
+  }
+  const achieved=applyB(B,u);
+  const forces=thrusters.map((t,i)=>({id:t.id,fx:u[2*i],fy:u[2*i+1],
+    mag:Math.hypot(u[2*i],u[2*i+1]),azimuth:Math.atan2(u[2*i+1],u[2*i])*R2D,
+    load:Math.hypot(u[2*i],u[2*i+1])/caps[i],saturated:saturated.includes(i),disabled:!!disabled[i]}));
+  const power=forces.reduce((s,f)=>s+900*Math.pow(f.mag/TMAX,1.5),0); /* kW, 900 kW rated each */
+  return {u,forces,achieved,residual:[tau[0]-achieved[0],tau[1]-achieved[1],tau[2]-achieved[2]],
+    saturated,powerKw:power,cost:u.reduce((s,v,k)=>s+weights[Math.floor(k/2)]*v*v,0)};
+}
+/* ---------- environment forces (body frame) ---------- */
+/* env: {windSpeed,windDirFrom,currentSpeed,currentDirTo,hs,waveDirFrom} dirs deg compass.
+   Returns mean (steady) generalized force in body frame for heading psi (rad). */
+function envForceMean(env,psi){
+  const rhoAir=1.225,rhoSea=1025;
+  function quad(speed,dirToDeg,areaF,areaL,rho,cF,cL){
+    /* relative flow direction in body frame: flow heading (compass, to) minus psi */
+    const rel=(dirToDeg*D2R)-psi; /* angle from bow, + to starboard(east of bow) */
+    const fx=0.5*rho*speed*speed*areaF*cF*Math.cos(rel)*Math.abs(Math.cos(rel));
+    const fy=0.5*rho*speed*speed*areaL*cL*Math.sin(rel)*Math.abs(Math.sin(rel));
+    /* yaw moment approx: lateral force acting at centre of pressure offset */
+    const mz=fy*VESSEL.L*0.06*Math.cos(rel);
+    return [fx,fy,mz];
+  }
+  const w=quad(env.windSpeed,(env.windDirFrom+180)%360,VESSEL.windAreaFront,VESSEL.windAreaLat,rhoAir,0.85,0.95);
+  const c=quad(env.currentSpeed,env.currentDirTo,VESSEL.currAreaFront,VESSEL.currAreaLat,rhoSea,0.7,0.9);
+  /* wave mean drift ~ k Hs^2 */
+  const wv=quad(Math.max(0,env.hs),(env.waveDirFrom+180)%360,26000,52000,1,1,1); /* quad() squares speed -> drift ~ Hs^2 */
+  return [w[0]+c[0]+wv[0],w[1]+c[1]+wv[1],w[2]+c[2]+wv[2]];
+}
+/* ---------- simulation ---------- */
+function createSim(opts){
+  opts=opts||{};
+  return {t:0,x:opts.x||0,y:opts.y||0,psi:opts.psi||0,vx:0,vy:0,r:0,
+    intX:0,intY:0,intPsi:0,tauAct:[0,0,0],gust:0,rng:createRng(opts.seed||42),
+    wavePhases:[0.7,2.1,4.4],lastAlloc:null,lastTau:[0,0,0],lastEnv:[0,0,0]};
+}
+function pidGains(gainScale){
+  const wn=0.08*gainScale,zeta=0.9,m=VESSEL.mass;
+  const wnP=0.06*gainScale;
+  return {kp:m*wn*wn,kd:2*zeta*wn*m,ki:m*wn*wn*wn/4,
+          kpP:VESSEL.Iz*wnP*wnP,kdP:2*zeta*wnP*VESSEL.Iz,kiP:VESSEL.Iz*wnP*wnP*wnP/4};
+}
+/* one step. cfg:{target:{x,y,psi},env,gain,feedforward,disabled} dt seconds.
+   Dynamics in NED for translation; allocation in body frame. */
+function stepSim(sim,cfg,dt){
+  const g=pidGains(cfg.gain||1),tg=cfg.target;
+  const ex=tg.x-sim.x,ey=tg.y-sim.y,ep=wrapPi(tg.psi-sim.psi);
+  sim.intX+=ex*dt;sim.intY+=ey*dt;sim.intPsi+=ep*dt;
+  const iMax=4000; /* anti-windup clamp on integral state (m*s) */
+  sim.intX=Math.max(-iMax,Math.min(iMax,sim.intX));
+  sim.intY=Math.max(-iMax,Math.min(iMax,sim.intY));
+  sim.intPsi=Math.max(-300,Math.min(300,sim.intPsi));
+  /* desired generalized force in NED */
+  let tauN=g.kp*ex+g.kd*(0-sim.vx)+g.ki*sim.intX;
+  let tauE=g.kp*ey+g.kd*(0-sim.vy)+g.ki*sim.intY;
+  let tauM=g.kpP*ep+g.kdP*(0-sim.r)+g.kiP*sim.intPsi;
+  /* environment: mean + gust (OU) + wave oscillation */
+  sim.gust+=(-sim.gust/25)*dt+ (sim.rng()-0.5)*2*Math.sqrt(dt)*0.55;
+  const envEff=Object.assign({},cfg.env,{windSpeed:Math.max(0,cfg.env.windSpeed+sim.gust)});
+  const envBody=envForceMean(envEff,sim.psi);
+  const oscAmp=9000*cfg.env.hs; /* first-order wave force amplitude scale (N) */
+  const osc=oscAmp*(Math.sin(0.55*sim.t+sim.wavePhases[0])+0.6*Math.sin(0.83*sim.t+sim.wavePhases[1])+0.35*Math.sin(1.21*sim.t+sim.wavePhases[2]))/1.95;
+  const waveRel=((cfg.env.waveDirFrom+180)%360)*D2R-sim.psi;
+  envBody[0]+=osc*Math.cos(waveRel);envBody[1]+=osc*Math.sin(waveRel);
+  /* rotate env to NED for feedforward + dynamics */
+  const cs=Math.cos(sim.psi),sn=Math.sin(sim.psi);
+  const envN=cs*envBody[0]-sn*envBody[1],envE=sn*envBody[0]+cs*envBody[1];
+  if(cfg.feedforward){
+    const ff=envForceMean(cfg.env,sim.psi);
+    tauN-=cs*ff[0]-sn*ff[1];tauE-=sn*ff[0]+cs*ff[1];tauM-=ff[2];
+  }
+  /* demand to body frame, allocate */
+  const tauBody=[cs*tauN+sn*tauE,-sn*tauN+cs*tauE,tauM];
+  const alloc=allocate(tauBody,THRUSTERS,{disabled:cfg.disabled||[false,false,false,false]});
+  /* actuator first-order lag */
+  const Tc=4,alpha=dt/(Tc+dt);
+  for(let k=0;k<3;k++)sim.tauAct[k]+=(alloc.achieved[k]-sim.tauAct[k])*alpha;
+  const actN=cs*sim.tauAct[0]-sn*sim.tauAct[1],actE=sn*sim.tauAct[0]+cs*sim.tauAct[1];
+  const ax=(actN+envN-VESSEL.dampX*sim.vx)/VESSEL.mass;
+  const ay=(actE+envE-VESSEL.dampY*sim.vy)/VESSEL.mass;
+  const ar=(sim.tauAct[2]+envBody[2]-VESSEL.dampPsi*sim.r)/VESSEL.Iz;
+  sim.vx+=ax*dt;sim.vy+=ay*dt;sim.r+=ar*dt;
+  sim.x+=sim.vx*dt;sim.y+=sim.vy*dt;sim.psi=wrapPi(sim.psi+sim.r*dt);
+  sim.t+=dt;sim.lastAlloc=alloc;sim.lastTau=tauBody;sim.lastEnv=envBody;
+  sim.lastErr=Math.hypot(ex,ey);sim.lastPsiErr=ep;
+  return sim;
+}
+/* ---------- UI ---------- */
+const $=id=>document.getElementById(id);
+const state={sim:createSim({x:-25,y:18,psi:12*D2R}),playing:true,fault:false,feedforward:true,
+  cfg:null};
+function readCfg(){
+  const env={windSpeed:+$('wind').value,windDirFrom:+$('windDir').value,
+    currentSpeed:+$('curr').value,currentDirTo:+$('currDir').value,
+    hs:+$('hs').value,waveDirFrom:+$('waveDir').value};
+  state.cfg={target:{x:+$('tx').value,y:+$('ty').value,psi:+$('tpsi').value*D2R},
+    env,gain:+$('gain').value,feedforward:state.feedforward,
+    disabled:[false,false,state.fault,false]};
+  $('windV').textContent=env.windSpeed.toFixed(1)+' m/s';
+  $('windDirV').textContent=env.windDirFrom+'°';
+  $('currV').textContent=env.currentSpeed.toFixed(1)+' m/s';
+  $('currDirV').textContent=env.currentDirTo+'°';
+  $('hsV').textContent=env.hs.toFixed(1)+' m';
+  $('waveDirV').textContent=env.waveDirFrom+'°';
+  $('txV').textContent=$('tx').value+' m';$('tyV').textContent=$('ty').value+' m';
+  $('tpsiV').textContent=$('tpsi').value+'°';
+  $('gainV').textContent='×'+(+$('gain').value).toFixed(1);
+  $('speedV').textContent='×'+$('speed').value;
+  return state.cfg;
+}
+const trail=[];
+function draw(){
+  const cv=$('sea');if(!cv||!cv.getContext)return;
+  const ctx=cv.getContext('2d');if(!ctx)return;
+  const W=cv.width,H=cv.height,scale=2.6; /* px per metre */
+  const cx=W/2,cy=H/2;
+  const X=y=>cx+y*scale, Y=x=>cy-x*scale;
+  ctx.clearRect(0,0,W,H);
+  ctx.strokeStyle='rgba(80,140,190,.18)';ctx.lineWidth=1;
+  for(let m=-100;m<=100;m+=20){ctx.beginPath();ctx.moveTo(X(m),0);ctx.lineTo(X(m),H);ctx.stroke();
+    ctx.beginPath();ctx.moveTo(0,Y(m));ctx.lineTo(W,Y(m));ctx.stroke();}
+  ctx.fillStyle='#93aec4';ctx.font='13px sans-serif';ctx.fillText('N ↑',cx+6,18);
+  const cfg=state.cfg,sim=state.sim;
+  /* watch circle */
+  ctx.strokeStyle='rgba(81,216,138,.55)';ctx.setLineDash([6,5]);
+  ctx.beginPath();ctx.arc(X(cfg.target.y),Y(cfg.target.x),10*scale,0,7);ctx.stroke();ctx.setLineDash([]);
+  ctx.strokeStyle='#51d88a';ctx.beginPath();
+  ctx.moveTo(X(cfg.target.y)-9,Y(cfg.target.x));ctx.lineTo(X(cfg.target.y)+9,Y(cfg.target.x));
+  ctx.moveTo(X(cfg.target.y),Y(cfg.target.x)-9);ctx.lineTo(X(cfg.target.y),Y(cfg.target.x)+9);ctx.stroke();
+  /* trail */
+  ctx.strokeStyle='rgba(255,180,84,.6)';ctx.beginPath();
+  trail.forEach((p,i)=>{const px=X(p[1]),py=Y(p[0]);i?ctx.lineTo(px,py):ctx.moveTo(px,py);});ctx.stroke();
+  /* env arrows */
+  function arrow(dirToDeg,len,color,label){
+    const a=dirToDeg*D2R,ex2=cx+Math.sin(a)*len,ey2=cy-Math.cos(a)*len;
+    ctx.strokeStyle=color;ctx.fillStyle=color;ctx.lineWidth=2.5;
+    ctx.beginPath();ctx.moveTo(cx-Math.sin(a)*len,cy+Math.cos(a)*len);ctx.lineTo(ex2,ey2);ctx.stroke();
+    ctx.beginPath();ctx.arc(ex2,ey2,4,0,7);ctx.fill();ctx.fillText(label,ex2+7,ey2);
+  }
+  arrow((cfg.env.windDirFrom+180)%360,60+cfg.env.windSpeed*4,'#39c2d7','風');
+  arrow(cfg.env.currentDirTo,50+cfg.env.currentSpeed*60,'#7ee0a3','流');
+  /* vessel */
+  ctx.save();ctx.translate(X(sim.y),Y(sim.x));ctx.rotate(sim.psi);
+  const L=VESSEL.L*scale,B=VESSEL.B*scale;
+  ctx.fillStyle='#173a57';ctx.strokeStyle='#ffb454';ctx.lineWidth=2;
+  ctx.beginPath();ctx.moveTo(0,-L/2);ctx.lineTo(B/2,-L/2+B*0.55);ctx.lineTo(B/2,L/2);
+  ctx.lineTo(-B/2,L/2);ctx.lineTo(-B/2,-L/2+B*0.55);ctx.closePath();ctx.fill();ctx.stroke();
+  ctx.fillStyle='#e8f2fa';ctx.fillRect(-B*0.32,-L*0.28,B*0.64,L*0.2);
+  /* thruster vectors (body: fx fwd=-y px, fy stbd=+x px) */
+  if(sim.lastAlloc)sim.lastAlloc.forces.forEach((f,i)=>{
+    const t=THRUSTERS[i],px=t.y*scale,py=-t.x*scale;
+    ctx.fillStyle=f.disabled?'#ff6b6b':(f.saturated?'#ff6b6b':'#39c2d7');
+    ctx.beginPath();ctx.arc(px,py,5,0,7);ctx.fill();
+    const vx=f.fy/TMAX*46,vy=-f.fx/TMAX*46;
+    ctx.strokeStyle=ctx.fillStyle;ctx.lineWidth=3;
+    ctx.beginPath();ctx.moveTo(px,py);ctx.lineTo(px+vx,py+vy);ctx.stroke();
+  });
+  ctx.restore();
+}
+function render(){
+  const sim=state.sim,alloc=sim.lastAlloc;
+  $('kErr').textContent=(sim.lastErr||0).toFixed(1);
+  $('kPsi').textContent=Math.abs((sim.lastPsiErr||0)*R2D).toFixed(1);
+  $('kTau').textContent=(Math.hypot(sim.lastTau[0],sim.lastTau[1])/1000).toFixed(0);
+  $('kPow').textContent=alloc?alloc.powerKw.toFixed(0):'–';
+  const sat=alloc&&alloc.saturated.length;
+  const resid=alloc?Math.hypot(alloc.residual[0],alloc.residual[1]):0;
+  $('kSat').innerHTML=!alloc?'–':(resid>5000?'<span class="warn">推力不足</span>':(sat?'<span class="warn">部分飽和</span>':'<span class="ok">正常</span>'));
+  $('kTime').textContent=sim.t.toFixed(0);
+  if(alloc){
+    $('thrBody').innerHTML=alloc.forces.map((f,i)=>'<tr><td>'+f.id+(f.disabled?'（故障）':'')+'</td><td>('+THRUSTERS[i].x+', '+THRUSTERS[i].y+')</td><td>'+(f.fx/1000).toFixed(0)+'</td><td>'+(f.fy/1000).toFixed(0)+'</td><td>'+(f.mag/1000).toFixed(0)+'</td><td>'+f.azimuth.toFixed(0)+'</td><td>'+(f.load*100).toFixed(0)+'%</td><td><div class="bar"><i style="width:'+Math.min(100,f.load*100)+'%"></i></div></td></tr>').join('');
+    $('allocNote').innerHTML='需求 τ = ['+(sim.lastTau[0]/1000).toFixed(0)+' kN, '+(sim.lastTau[1]/1000).toFixed(0)+' kN, '+(sim.lastTau[2]/1e6).toFixed(2)+' MN·m]；分配殘差 |ΔF| = '+(resid/1000).toFixed(2)+' kN'+(sat?'；飽和推進器：'+alloc.saturated.map(i=>THRUSTERS[i].id).join(', '):'')+'。環境力（船體座標）≈ ['+(sim.lastEnv[0]/1000).toFixed(0)+', '+(sim.lastEnv[1]/1000).toFixed(0)+'] kN。';
+  }
+  draw();
+}
+function tick(){
+  if(state.playing){
+    readCfg();
+    const steps=+$('speed').value*2;
+    for(let i=0;i<steps;i++)stepSim(state.sim,state.cfg,0.25);
+    trail.push([state.sim.x,state.sim.y]);if(trail.length>400)trail.shift();
+    render();
+  }
+  if(typeof requestAnimationFrame==='function')requestAnimationFrame(tick);
+}
+['wind','windDir','curr','currDir','hs','waveDir','tx','ty','tpsi','gain','speed'].forEach(id=>{
+  $(id).addEventListener('input',()=>{readCfg();render();});
+});
+$('btnPlay').addEventListener('click',e=>{state.playing=!state.playing;
+  e.target.textContent=state.playing?'⏸ 暫停':'▶ 繼續';e.target.classList.toggle('on',state.playing);});
+$('btnReset').addEventListener('click',()=>{state.sim=createSim({x:-25,y:18,psi:12*D2R});trail.length=0;readCfg();stepSim(state.sim,state.cfg,0.25);render();});
+$('btnGust').addEventListener('click',()=>{state.sim.gust+=14;});
+$('btnFault').addEventListener('click',e=>{state.fault=!state.fault;
+  e.target.textContent=state.fault?'⚠ T3 故障中（點按修復）':'⚠ 模擬 T3 故障';
+  e.target.classList.toggle('on',state.fault);readCfg();});
+$('btnFF').addEventListener('click',e=>{state.feedforward=!state.feedforward;
+  e.target.textContent='環境前饋：'+(state.feedforward?'開':'關');
+  e.target.classList.toggle('on',state.feedforward);readCfg();});
+$('sea').addEventListener('click',e=>{
+  const r=e.target.getBoundingClientRect();
+  const px=(e.clientX-r.left)/r.width*820,py=(e.clientY-r.top)/r.height*560;
+  const y=(px-410)/2.6,x=(280-py)/2.6;
+  $('tx').value=Math.max(-60,Math.min(60,Math.round(x)));
+  $('ty').value=Math.max(-60,Math.min(60,Math.round(y)));
+  readCfg();render();
+});
+readCfg();stepSim(state.sim,state.cfg,0.25);render();
+if(typeof requestAnimationFrame==='function')requestAnimationFrame(tick);
+window.__app={allocate,buildB,applyB,envForceMean,createSim,stepSim,pidGains,wrapPi,createRng,inv3,THRUSTERS,VESSEL,TMAX,state};
+</script>
+</body>
+</html>
